@@ -28,10 +28,12 @@ import numpy as np
 # Byte offsets inside header.bin. hnswlib writes the struct fields in this order,
 # and the layout is not documented anywhere, so the numbers were read off a real
 # index. entry_size sits at 28. It is not at 36, which is the obvious guess and
-# the wrong one.
+# the wrong one: 36 holds the offset of the label inside each entry.
 HEADER_NUM_VECTORS = 20
 HEADER_ENTRY_SIZE = 28
+HEADER_LABEL_OFFSET = 36
 HEADER_VECTOR_OFFSET = 44
+LABEL_BYTES = 8  # hnswlib labeltype is size_t
 
 FLOAT32_BYTES = 4
 
@@ -77,35 +79,41 @@ def find_collection_folder(db_path: Path, marker: str) -> Path | None:
     )
 
 
-def parse_hnsw_header(header: bytes) -> tuple[int, int, int]:
-    """Vector count, entry size and vector offset out of header.bin."""
+def parse_hnsw_header(header: bytes) -> tuple[int, int, int, int]:
+    """Vector count, entry size, vector offset and label offset out of header.bin."""
     if len(header) < HEADER_VECTOR_OFFSET + 4:
         raise ChromaIndexError(f"header.bin is {len(header)} bytes, too short to read")
+    u32 = lambda offset: struct.unpack("<I", header[offset : offset + 4])[0]  # noqa: E731
     return (
-        struct.unpack("<I", header[HEADER_NUM_VECTORS : HEADER_NUM_VECTORS + 4])[0],
-        struct.unpack("<I", header[HEADER_ENTRY_SIZE : HEADER_ENTRY_SIZE + 4])[0],
-        struct.unpack("<I", header[HEADER_VECTOR_OFFSET : HEADER_VECTOR_OFFSET + 4])[0],
+        u32(HEADER_NUM_VECTORS),
+        u32(HEADER_ENTRY_SIZE),
+        u32(HEADER_VECTOR_OFFSET),
+        u32(HEADER_LABEL_OFFSET),
     )
 
 
 def extract_vectors(
-    data: bytes, num_vectors: int, entry_size: int, vector_offset: int, dimensions: int
+    data: bytes, num_vectors: int, entry_size: int, vector_offset: int, label_offset: int, dimensions: int
 ) -> dict[int, np.ndarray]:
     """Pull the float32 vectors out of data_level0.bin, keyed by HNSW label.
 
-    Labels start at one and positions in the file start at zero, so label N sits
-    at position N-1. An entry that would run past the end of the file is left
-    out rather than returned truncated, which happens when the index is still
-    being written or when the dimension count is wrong.
+    Each entry carries its own label. Position in the file is not the label:
+    hnswlib inserting on several threads writes entries in the order the threads
+    finish. An entry that would run past the end of the file is left out rather
+    than returned truncated, which happens when the index is still being written
+    or when the dimension count is wrong.
     """
     if entry_size <= 0:
         raise ChromaIndexError(f"entry_size must be positive, got {entry_size}")
 
     span = dimensions * FLOAT32_BYTES
     vectors = {}
-    for label in range(1, num_vectors + 1):
-        start = (label - 1) * entry_size + vector_offset
-        if start + span <= len(data):
+    for position in range(num_vectors):
+        entry = position * entry_size
+        start = entry + vector_offset
+        label_at = entry + label_offset
+        if start + span <= len(data) and label_at + LABEL_BYTES <= len(data):
+            label = struct.unpack("<Q", data[label_at : label_at + LABEL_BYTES])[0]
             vectors[label] = np.frombuffer(data[start : start + span], dtype=np.float32).copy()
     return vectors
 

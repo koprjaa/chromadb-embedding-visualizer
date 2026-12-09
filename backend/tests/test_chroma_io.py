@@ -26,6 +26,7 @@ import pytest
 from chroma_io import (
     FLOAT32_BYTES,
     HEADER_ENTRY_SIZE,
+    HEADER_LABEL_OFFSET,
     HEADER_NUM_VECTORS,
     HEADER_VECTOR_OFFSET,
     SCENE_RADIUS,
@@ -41,23 +42,32 @@ DIMENSIONS = 4
 VECTOR_OFFSET = 8
 
 
-def make_header(num_vectors, entry_size, vector_offset, size=64):
-    """A header.bin holding the three fields the reader looks for."""
+LABEL_OFFSET = VECTOR_OFFSET + DIMENSIONS * FLOAT32_BYTES
+
+
+def make_header(num_vectors, entry_size, vector_offset, label_offset=0, size=64):
+    """A header.bin holding the four fields the reader looks for."""
     buf = bytearray(size)
     struct.pack_into("<I", buf, HEADER_NUM_VECTORS, num_vectors)
     struct.pack_into("<I", buf, HEADER_ENTRY_SIZE, entry_size)
+    struct.pack_into("<I", buf, HEADER_LABEL_OFFSET, label_offset)
     struct.pack_into("<I", buf, HEADER_VECTOR_OFFSET, vector_offset)
     return bytes(buf)
 
 
-def make_data(vectors, entry_size=None, vector_offset=VECTOR_OFFSET):
-    """A data_level0.bin holding the given vectors, one per entry slot."""
+def make_data(vectors, labels=None):
+    """A data_level0.bin like hnswlib writes it: per entry the vector, then its uint64 label.
+    Labels default to position + 1, the order a single-threaded insert produces."""
+    labels = labels or list(range(1, len(vectors) + 1))
     span = len(vectors[0]) * FLOAT32_BYTES
-    entry_size = entry_size or vector_offset + span + 4  # trailing bytes per entry
+    entry_size = VECTOR_OFFSET + span + 8
     buf = bytearray(entry_size * len(vectors))
-    for position, vector in enumerate(vectors):
-        start = position * entry_size + vector_offset
-        buf[start : start + span] = np.asarray(vector, dtype=np.float32).tobytes()
+    for position, (vector, label) in enumerate(zip(vectors, labels, strict=True)):
+        start = position * entry_size
+        buf[start + VECTOR_OFFSET : start + VECTOR_OFFSET + span] = np.asarray(
+            vector, dtype=np.float32
+        ).tobytes()
+        struct.pack_into("<Q", buf, start + LABEL_OFFSET, label)
     return bytes(buf), entry_size
 
 
@@ -65,14 +75,13 @@ def make_data(vectors, entry_size=None, vector_offset=VECTOR_OFFSET):
 
 
 def test_header_fields_are_read_from_their_offsets():
-    assert parse_hnsw_header(make_header(601, 4128, 32)) == (601, 4128, 32)
+    assert parse_hnsw_header(make_header(601, 4128, 32, 4120)) == (601, 4128, 32, 4120)
 
 
 def test_entry_size_is_read_from_offset_28_not_36():
     """The offset is undocumented and 36 is the plausible wrong answer."""
-    header = bytearray(make_header(10, 4128, 32))
-    struct.pack_into("<I", header, 36, 999999)
-    assert parse_hnsw_header(bytes(header))[1] == 4128
+    header = make_header(10, 4128, 32, label_offset=999999)
+    assert parse_hnsw_header(header)[1] == 4128
 
 
 def test_a_truncated_header_is_rejected():
@@ -81,8 +90,8 @@ def test_a_truncated_header_is_rejected():
 
 
 def test_a_header_exactly_long_enough_is_accepted():
-    header = make_header(1, 16, 0, size=HEADER_VECTOR_OFFSET + 4)
-    assert parse_hnsw_header(header) == (1, 16, 0)
+    header = make_header(1, 16, 0, 8, size=HEADER_VECTOR_OFFSET + 4)
+    assert parse_hnsw_header(header) == (1, 16, 0, 8)
 
 
 # --- extract_vectors --------------------------------------------------------
@@ -91,7 +100,7 @@ def test_a_header_exactly_long_enough_is_accepted():
 def test_vectors_come_back_keyed_by_label_starting_at_one():
     vectors = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]
     data, entry_size = make_data(vectors)
-    got = extract_vectors(data, 2, entry_size, VECTOR_OFFSET, DIMENSIONS)
+    got = extract_vectors(data, 2, entry_size, VECTOR_OFFSET, LABEL_OFFSET, DIMENSIONS)
     assert sorted(got) == [1, 2]
     np.testing.assert_allclose(got[1], vectors[0])
     np.testing.assert_allclose(got[2], vectors[1])
@@ -101,28 +110,40 @@ def test_label_n_is_read_from_position_n_minus_one():
     """An off-by-one here shifts every document onto the wrong coordinates."""
     vectors = [[1.0, 1.0, 1.0, 1.0], [2.0, 2.0, 2.0, 2.0], [3.0, 3.0, 3.0, 3.0]]
     data, entry_size = make_data(vectors)
-    got = extract_vectors(data, 3, entry_size, VECTOR_OFFSET, DIMENSIONS)
+    got = extract_vectors(data, 3, entry_size, VECTOR_OFFSET, LABEL_OFFSET, DIMENSIONS)
     np.testing.assert_allclose(got[3], vectors[2])
+
+
+def test_the_label_comes_from_the_entry_not_its_position():
+    """hnswlib with num_threads > 1 writes entries in finishing order, not label order.
+    A real chroma-hnswlib index of 2000 vectors built on 8 threads had 115 entries
+    where position + 1 was not the label, so those documents got another's vector."""
+    vectors = [[1.0, 1.0, 1.0, 1.0], [2.0, 2.0, 2.0, 2.0], [3.0, 3.0, 3.0, 3.0]]
+    data, entry_size = make_data(vectors, labels=[2, 3, 1])
+    got = extract_vectors(data, 3, entry_size, VECTOR_OFFSET, LABEL_OFFSET, DIMENSIONS)
+    np.testing.assert_allclose(got[2], vectors[0])
+    np.testing.assert_allclose(got[3], vectors[1])
+    np.testing.assert_allclose(got[1], vectors[2])
 
 
 def test_an_entry_running_past_the_end_of_the_file_is_left_out():
     vectors = [[1.0, 2.0, 3.0, 4.0]]
     data, entry_size = make_data(vectors)
-    got = extract_vectors(data, 5, entry_size, VECTOR_OFFSET, DIMENSIONS)
+    got = extract_vectors(data, 5, entry_size, VECTOR_OFFSET, LABEL_OFFSET, DIMENSIONS)
     assert list(got) == [1]
 
 
 def test_a_wrong_dimension_count_drops_entries_rather_than_truncating():
     vectors = [[1.0, 2.0, 3.0, 4.0]]
     data, entry_size = make_data(vectors)
-    assert extract_vectors(data, 1, entry_size, VECTOR_OFFSET, 4096) == {}
+    assert extract_vectors(data, 1, entry_size, VECTOR_OFFSET, LABEL_OFFSET, 4096) == {}
 
 
 def test_the_returned_array_does_not_share_memory_with_the_buffer():
     """np.frombuffer gives a read-only view onto bytes, which breaks later math."""
     vectors = [[1.0, 2.0, 3.0, 4.0]]
     data, entry_size = make_data(vectors)
-    got = extract_vectors(data, 1, entry_size, VECTOR_OFFSET, DIMENSIONS)
+    got = extract_vectors(data, 1, entry_size, VECTOR_OFFSET, LABEL_OFFSET, DIMENSIONS)
     got[1] += 1  # would raise on a read-only view
     np.testing.assert_allclose(got[1], [2.0, 3.0, 4.0, 5.0])
 
@@ -130,11 +151,11 @@ def test_the_returned_array_does_not_share_memory_with_the_buffer():
 @pytest.mark.parametrize("entry_size", [0, -8])
 def test_a_nonsense_entry_size_is_rejected(entry_size):
     with pytest.raises(ChromaIndexError):
-        extract_vectors(b"\x00" * 64, 1, entry_size, 0, DIMENSIONS)
+        extract_vectors(b"\x00" * 64, 1, entry_size, 0, 16, DIMENSIONS)
 
 
 def test_no_vectors_gives_an_empty_result():
-    assert extract_vectors(b"\x00" * 64, 0, 16, 0, DIMENSIONS) == {}
+    assert extract_vectors(b"\x00" * 64, 0, 16, 0, 16, DIMENSIONS) == {}
 
 
 # --- normalize_coords -------------------------------------------------------

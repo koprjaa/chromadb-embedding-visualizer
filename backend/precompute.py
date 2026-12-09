@@ -118,7 +118,7 @@ def load_id_mapping():
     with pickle_file.open("rb") as f:
         metadata = pickle.load(f)
 
-    # id_to_label: UUID -> HNSW internal label (index in binary file)
+    # id_to_label: UUID -> HNSW label (stored inside each entry of data_level0.bin)
     id_to_label = metadata.get("id_to_label", {})
     print(f"   Loaded mapping for {len(id_to_label)} embeddings")
 
@@ -134,13 +134,15 @@ def read_all_embeddings(dimensions=1024):
     data_file = folder / "data_level0.bin"
     print(f"Reading embeddings from {data_file}...")
 
-    num_vectors, entry_size, vector_offset = parse_hnsw_header((folder / "header.bin").read_bytes())
+    num_vectors, entry_size, vector_offset, label_offset = parse_hnsw_header(
+        (folder / "header.bin").read_bytes()
+    )
     print(f"   Header: {num_vectors} vectors, entry_size={entry_size}, vector_offset={vector_offset}")
 
     data = data_file.read_bytes()
     print(f"   File contains {len(data) // entry_size} vector slots")
 
-    return extract_vectors(data, num_vectors, entry_size, vector_offset, dimensions)
+    return extract_vectors(data, num_vectors, entry_size, vector_offset, label_offset, dimensions)
 
 
 def reduce_embeddings_to_3d(embeddings: np.ndarray) -> np.ndarray:
